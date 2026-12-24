@@ -161,6 +161,98 @@ out:
     return ret;
 }
 
+/* Either include order must index the shared subtree only once and attach it
+ * to the ancestor, so an exclusion removes the complete subtree. */
+static int check_overlapping_roots(void)
+{
+    struct onas_ht *ht = NULL;
+    char late[sizeof(dirs[EXCLUDED]) + 8];
+    int order, ret = 1;
+
+    if (snprintf(late, sizeof(late), "%s/late", dirs[EXCLUDED]) >= (int)sizeof(late)) return 1;
+
+    for (order = 0; order < 2; order++) {
+        if (onas_ht_init(&ht, ONAS_DEFAULT_HT_SIZE)) goto out;
+        if (order == 0) {
+            if (onas_ht_add_hierarchy(ht, dirs[ROOT]) || onas_ht_add_hierarchy(ht, dirs[EXCLUDED])) goto out;
+        } else {
+            if (onas_ht_add_hierarchy(ht, dirs[EXCLUDED]) || mkdir(late, 0700) ||
+                onas_ht_add_hierarchy(ht, dirs[ROOT])) goto out;
+        }
+        if (!has_child(ht, ROOT, "excluded") ||
+            (order == 1 && CL_SUCCESS != onas_ht_get(ht, late, strlen(late), NULL)) ||
+            CL_SUCCESS != onas_ht_rm_hierarchy(ht, dirs[EXCLUDED], strlen(dirs[EXCLUDED]), 0) ||
+            has_child(ht, ROOT, "excluded") || present(ht, EXCLUDED) || present(ht, SUB) ||
+            present(ht, DEEPER) || present(ht, OTHER) ||
+            (order == 1 && CL_SUCCESS == onas_ht_get(ht, late, strlen(late), NULL))) {
+            fprintf(stderr, "FAIL: overlap handling failed in include order %d\n", order);
+            goto out;
+        }
+        onas_free_ht(ht);
+        ht = NULL;
+        if (order == 1 && rmdir(late)) goto out;
+    }
+    ret = 0;
+out:
+    if (order == 1) rmdir(late);
+    onas_free_ht(ht);
+    return ret;
+}
+
+/* FTS may expose a trailing-slash root with a different spelling from its
+ * descendants' parent. The root must still own and release its children. */
+static int check_trailing_slash_root(void)
+{
+    struct onas_ht *ht = NULL;
+    char root_slash[sizeof(dirs[ROOT]) + 2];
+    struct onas_element *root = NULL;
+    struct onas_lnode *child;
+    int len, ret = 1, found = 0;
+
+    len = snprintf(root_slash, sizeof(root_slash), "%s/", dirs[ROOT]);
+    if (len < 0 || (size_t)len >= sizeof(root_slash)) return 1;
+    if (onas_ht_init(&ht, ONAS_DEFAULT_HT_SIZE) || onas_ht_add_hierarchy(ht, root_slash) ||
+        CL_SUCCESS != onas_ht_get(ht, root_slash, (size_t)len, &root)) goto out;
+    for (child = root->data->childhead->next; child != root->data->childtail; child = child->next)
+        if (!strcmp(child->dirname, "excluded")) found = 1;
+    if (!found || !present(ht, DEEPER) ||
+        CL_SUCCESS != onas_ht_rm_hierarchy(ht, dirs[EXCLUDED], strlen(dirs[EXCLUDED]), 0)) goto out;
+    for (child = root->data->childhead->next; child != root->data->childtail; child = child->next)
+        if (!strcmp(child->dirname, "excluded")) goto out;
+    if (CL_SUCCESS != onas_ht_rm_hierarchy(ht, root_slash, (size_t)len, 0)) goto out;
+    ret = 0;
+out:
+    if (ret) fprintf(stderr, "FAIL: trailing-slash root lost its child links\n");
+    onas_free_ht(ht);
+    return ret;
+}
+
+/* A slash after a final symlink changes FTS_PHYSICAL traversal. Keep that
+ * spelling as a separate root so the linked directory is still indexed. */
+static int check_symlink_slash_root(void)
+{
+    struct onas_ht *ht = NULL;
+    char link[sizeof(dirs[ROOT]) + 6];
+    char link_slash[sizeof(link) + 2];
+    char child[sizeof(link) + 6];
+    int ret = 1;
+
+    if (snprintf(link, sizeof(link), "%s/link", dirs[ROOT]) >= (int)sizeof(link) ||
+        snprintf(link_slash, sizeof(link_slash), "%s/", link) >= (int)sizeof(link_slash) ||
+        snprintf(child, sizeof(child), "%ssub", link_slash) >= (int)sizeof(child)) return 1;
+    if (symlink(dirs[EXCLUDED], link)) return 1;
+    if (onas_ht_init(&ht, ONAS_DEFAULT_HT_SIZE) || onas_ht_add_hierarchy(ht, link_slash) ||
+        CL_SUCCESS != onas_ht_get(ht, link_slash, strlen(link_slash), NULL) ||
+        CL_SUCCESS != onas_ht_get(ht, child, strlen(child), NULL) ||
+        CL_SUCCESS != onas_ht_rm_hierarchy(ht, link_slash, strlen(link_slash), 0)) goto out;
+    ret = 0;
+out:
+    if (ret) fprintf(stderr, "FAIL: trailing-slash symlink root was not traversed\n");
+    onas_free_ht(ht);
+    unlink(link);
+    return ret;
+}
+
 int main(void)
 {
     char root[256];
@@ -195,6 +287,9 @@ int main(void)
     ret |= check_rm_top();
     ret |= check_rm_unlinked_child();
     ret |= check_replace_child();
+    ret |= check_overlapping_roots();
+    ret |= check_trailing_slash_root();
+    ret |= check_symlink_slash_root();
     if (0 == ret) printf("PASS: clamonacc DDD hierarchy removal\n");
 
 out:

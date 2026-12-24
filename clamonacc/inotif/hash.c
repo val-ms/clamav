@@ -593,24 +593,10 @@ inline static char *onas_get_parent(const char *pathname, size_t len)
 {
     if (!pathname || len <= 1) return NULL;
 
-    int idx   = len - 2;
-    char *ret = NULL;
-
-    while (idx >= 0 && pathname[idx] != '/') {
-        idx--;
-    }
-
-    if (idx == 0) {
-        idx++;
-    }
-
-    ret = CLI_STRNDUP(pathname, idx);
-    if (!ret) {
-        errno = ENOMEM;
-        return NULL;
-    }
-
-    return ret;
+    while (len > 1 && pathname[len - 1] == '/') len--;
+    while (len > 0 && pathname[len - 1] != '/') len--;
+    if (len == 0) return NULL;
+    return CLI_STRNDUP(pathname, len == 1 ? 1 : len - 1);
 }
 
 /**
@@ -698,16 +684,10 @@ int onas_ht_add_hierarchy(struct onas_ht *ht, const char *pathname)
 {
     if (!ht || !pathname) return CL_ENULLARG;
 
-    int ret           = 0;
-    FTS *ftsp         = NULL;
-    int ftspopts      = FTS_PHYSICAL | FTS_XDEV;
-    FTSENT *curr      = NULL;
-    FTSENT *childlist = NULL;
-
-    size_t len = strlen(pathname);
-    char *prnt = onas_get_parent(pathname, len);
-    if (prnt) onas_ht_add_child(ht, prnt, strlen(prnt), pathname, len);
-    free(prnt);
+    int ret      = CL_SUCCESS;
+    FTS *ftsp    = NULL;
+    FTSENT *curr = NULL;
+    int ftspopts = FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR;
 
     char *const pathargv[] = {(char *)pathname, NULL};
     if (!(ftsp = _priv_fts_open(pathargv, ftspopts, NULL))) {
@@ -717,56 +697,80 @@ int onas_ht_add_hierarchy(struct onas_ht *ht, const char *pathname)
     }
 
     while ((curr = _priv_fts_read(ftsp))) {
+        struct onas_hnode *hnode;
+        struct onas_element *elem   = NULL;
+        struct onas_element *parent = NULL;
+        char *parent_slash          = NULL;
+        const char *child_name;
+        struct onas_lnode *linked;
+        bool already_linked = false;
 
-        struct onas_hnode *hnode = NULL;
+        if (curr->fts_info != FTS_D) continue;
+        if (CL_SUCCESS == onas_ht_get(ht, curr->fts_path, curr->fts_pathlen, &elem)) {
+            /* A descendant included first is not a duplicate directory.
+             * Traverse it again so newly arrived children are still indexed. */
+            hnode = elem->data;
+        } else {
+            hnode = onas_hashnode_init();
+            if (!hnode) {
+                ret = CL_EMEM;
+                goto out;
+            }
+            hnode->pathlen  = curr->fts_pathlen;
+            hnode->pathname = CLI_STRNDUP(curr->fts_path, hnode->pathlen);
+            if (!hnode->pathname) {
+                onas_free_hashnode(hnode);
+                ret = CL_EMEM;
+                goto out;
+            }
+            hnode->prnt_pathname = onas_get_parent(hnode->pathname, hnode->pathlen);
+            hnode->prnt_pathlen  = hnode->prnt_pathname ? strlen(hnode->prnt_pathname) : 0;
+            elem                 = onas_element_init(hnode, hnode->pathname, hnode->pathlen);
+            if (!elem) {
+                onas_free_hashnode(hnode);
+                ret = CL_EMEM;
+                goto out;
+            }
+            if (CL_SUCCESS != onas_ht_insert(ht, elem)) {
+                onas_free_element(elem);
+                ret = CL_EARG;
+                goto out;
+            }
+        }
 
-        /* May want to handle other options in the future. */
-        switch (curr->fts_info) {
-            case FTS_D:
-                hnode = onas_hashnode_init();
-                if (!hnode) {
-                    ret = CL_EMEM;
-                    goto out;
-                }
+        /* Link only directories FTS actually visited. This avoids leaving a
+         * parent pointing at a child that was not indexed. */
+        if (!hnode->prnt_pathname) continue;
+        if (CL_SUCCESS != onas_ht_get(ht, hnode->prnt_pathname, hnode->prnt_pathlen, &parent) &&
+            hnode->prnt_pathlen > 0 && hnode->prnt_pathname[hnode->prnt_pathlen - 1] != '/') {
+            parent_slash = malloc(hnode->prnt_pathlen + 2);
+            if (!parent_slash) {
+                ret = CL_EMEM;
+                goto out;
+            }
+            snprintf(parent_slash, hnode->prnt_pathlen + 2, "%s/", hnode->prnt_pathname);
+            onas_ht_get(ht, parent_slash, hnode->prnt_pathlen + 1, &parent);
+        }
+        free(parent_slash);
+        if (!parent) continue;
 
-                hnode->pathlen  = curr->fts_pathlen;
-                hnode->pathname = CLI_STRNDUP(curr->fts_path, hnode->pathlen);
-
-                hnode->prnt_pathname = onas_get_parent(hnode->pathname, hnode->pathlen);
-                if (hnode->prnt_pathname)
-                    hnode->prnt_pathlen = strlen(hnode->prnt_pathname);
-                else
-                    hnode->prnt_pathlen = 0;
+        /* A final symlink followed by a configured trailing slash is its own
+         * include root, not a child of a physical traversal of its parent. */
+        if (curr->fts_level == FTS_ROOTLEVEL && hnode->pathlen > 1 &&
+            hnode->pathname[hnode->pathlen - 1] == '/') continue;
+        child_name = curr->fts_name;
+        if (!child_name || !*child_name) {
+            const char *slash = strrchr(hnode->pathname, '/');
+            child_name        = slash ? slash + 1 : hnode->pathname;
+        }
+        for (linked = parent->data->childhead->next; linked != parent->data->childtail; linked = linked->next) {
+            if (0 == strcmp(linked->dirname, child_name)) {
+                already_linked = true;
                 break;
-            default:
-                continue;
+            }
         }
-
-        if ((childlist = _priv_fts_children(ftsp, 0))) {
-            do {
-                if (childlist->fts_info == FTS_D) {
-                    if (CL_EMEM == onas_add_hashnode_child(hnode, childlist->fts_name)) {
-
-                        ret = CL_EMEM;
-                        onas_free_hashnode(hnode);
-                        goto out;
-                    }
-                }
-            } while ((childlist = childlist->fts_link));
-        }
-
-        struct onas_element *elem = onas_element_init(hnode, hnode->pathname, hnode->pathlen);
-        if (!elem) {
+        if (!already_linked && CL_SUCCESS != onas_add_hashnode_child(parent->data, child_name)) {
             ret = CL_EMEM;
-            onas_free_hashnode(hnode);
-            goto out;
-        }
-
-        if (onas_ht_insert(ht, elem)) {
-            ret = -1;
-            /* Note: `onas_free_hashnode(hnode) will get called by the
-             *       `onas_free_element` call below */
-            onas_free_element(elem);
             goto out;
         }
     }
@@ -776,11 +780,9 @@ out:
         _priv_fts_close(ftsp);
     }
 
-    if (ret) {
-        return ret;
-    }
-
-    return CL_SUCCESS;
+    if (CL_SUCCESS == ret && CL_SUCCESS != onas_ht_get(ht, pathname, strlen(pathname), NULL))
+        ret = CL_EARG;
+    return ret;
 }
 
 /**
@@ -793,7 +795,6 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
     struct onas_hnode *hnode  = NULL;
     struct onas_element *elem = NULL;
     char *prntname            = NULL;
-    size_t prntlen            = 0;
 
     if (onas_ht_get(ht, pathname, len, &elem)) return CL_EARG;
 
@@ -802,28 +803,38 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
     struct onas_lnode *curr = hnode->childhead;
 
     if (level == 0) {
-        if (!(prntname = onas_get_parent(pathname, len))) return CL_EARG;
-
-        prntlen = strlen(prntname);
-        /* A root has no indexed parent. FTS can also index a child after
-         * its parent's child-list snapshot, leaving no link to detach. */
         struct onas_element *parent = NULL;
-        if (CL_SUCCESS == onas_ht_get(ht, prntname, prntlen, &parent)) {
-            int idx = onas_get_dirname_idx(pathname, len);
-            if (idx > 0) {
-                struct onas_lnode *linked;
-                for (linked = parent->data->childhead->next; linked != parent->data->childtail; linked = linked->next) {
-                    if (0 == strcmp(linked->dirname, pathname + idx)) {
-                        if (CL_SUCCESS != onas_ht_rm_child(ht, prntname, prntlen, pathname, len)) {
-                            free(prntname);
-                            return CL_EARG;
-                        }
-                        break;
+        struct onas_lnode *linked;
+        int child_idx   = onas_get_dirname_idx(pathname, len);
+        char *alternate = NULL;
+
+        prntname = onas_get_parent(pathname, len);
+        if (prntname && CL_SUCCESS != onas_ht_get(ht, prntname, strlen(prntname), &parent)) {
+            size_t parent_len = strlen(prntname);
+            if (prntname[parent_len - 1] != '/') {
+                alternate = malloc(parent_len + 2);
+                if (!alternate) {
+                    free(prntname);
+                    return CL_EMEM;
+                }
+                snprintf(alternate, parent_len + 2, "%s/", prntname);
+                onas_ht_get(ht, alternate, parent_len + 1, &parent);
+            }
+        }
+        if (parent && child_idx >= 0) {
+            for (linked = parent->data->childhead->next; linked != parent->data->childtail; linked = linked->next) {
+                if (!strcmp(linked->dirname, pathname + child_idx)) {
+                    int status = onas_rm_listnode(parent->data->childhead, pathname + child_idx);
+                    if (CL_SUCCESS != status) {
+                        free(alternate);
+                        free(prntname);
+                        return status;
                     }
+                    break;
                 }
             }
         }
-
+        free(alternate);
         free(prntname);
     }
 

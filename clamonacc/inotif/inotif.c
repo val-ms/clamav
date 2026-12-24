@@ -90,6 +90,39 @@ static size_t wdlt_len;
 static int onas_in_fd;
 extern pthread_t ddd_pid;
 
+/**
+ * @brief Use one hash key for ordinary directory roots with or without a
+ * trailing slash. Keep a trailing slash on a final symlink because FTS_PHYSICAL
+ * follows that form but does not follow the slash-free form.
+ */
+static char *onas_ddd_include_key(const char *pathname)
+{
+    char *key = cli_safer_strdup(pathname);
+    size_t len;
+    struct stat st;
+
+    if (!key) return NULL;
+    len = strlen(key);
+    while (len > 1 && key[len - 1] == '/') len--;
+    if (len < strlen(key)) {
+        key[len] = '\0';
+        if (lstat(key, &st) == 0 && S_ISLNK(st.st_mode)) {
+            key[len]     = '/';
+            key[len + 1] = '\0';
+        }
+    }
+    return key;
+}
+
+/** @brief Compare two configured paths without trailing directory slashes. */
+static bool onas_ddd_same_path(const char *first, const char *second)
+{
+    size_t first_len = strlen(first), second_len = strlen(second);
+    while (first_len > 1 && first[first_len - 1] == '/') first_len--;
+    while (second_len > 1 && second[second_len - 1] == '/') second_len--;
+    return first_len == second_len && 0 == strncmp(first, second, first_len);
+}
+
 static int onas_ddd_init_ht(uint32_t ht_size)
 {
 
@@ -494,6 +527,24 @@ done:
     return status;
 }
 
+/** @brief Preserve an exclusion regex that matches a root's original slash spelling. */
+static cl_error_t onas_ddd_exclude_root_spelling(const char *pattern, const char *display)
+{
+    char *key;
+    cl_error_t status = CL_SUCCESS;
+
+    if (1 != match_regex(display, pattern)) return CL_SUCCESS;
+    key = onas_ddd_include_key(display);
+    if (!key) return CL_EMEM;
+    if (CL_SUCCESS == onas_ht_get(ddd_ht, key, strlen(key), NULL)) {
+        status = onas_ht_rm_hierarchy(ddd_ht, key, strlen(key), 0);
+        if (CL_SUCCESS == status)
+            logg(LOGG_INFO, "ClamInotif: excluding '%s' (and all sub-directories)\n", display);
+    }
+    free(key);
+    return status;
+}
+
 /**
  * @brief Logs that the DDD thread could not finish setting up, and stops clamonacc.
  *
@@ -619,30 +670,36 @@ void *onas_ddd_th(void *arg)
     if ((pt = optget(ctx->clamdopts, "OnAccessIncludePath"))->enabled) {
 
         while (pt) {
-            if (!strcmp(pt->strarg, "/")) {
+            char *include_key = onas_ddd_include_key(pt->strarg);
+            if (!include_key) return onas_ddd_setup_failed();
+            if (!strcmp(include_key, "/")) {
                 logg(LOGG_ERROR, "ClamInotif: Not watching path '%s' while DDD is enabled\n", pt->strarg);
                 logg(LOGG_ERROR, "ClamInotif: Please use the OnAccessMountPath option to watch '%s'\n", pt->strarg);
+                free(include_key);
                 pt = (struct optstruct *)pt->nextarg;
                 continue;
             }
 
-            if (0 == strcmp(clamd_tmpdir, pt->strarg)) {
+            if (onas_ddd_same_path(clamd_tmpdir, include_key)) {
                 logg(LOGG_ERROR, "ClamInotif: Not watching path '%s'\n", pt->strarg);
                 logg(LOGG_ERROR, "ClamInotif: ClamOnAcc should not watch the directory clamd is using for temp files\n");
                 logg(LOGG_ERROR, "ClamInotif: Consider setting TemporaryDirectory in clamd.conf to a different directory.\n");
+                free(include_key);
                 pt = (struct optstruct *)pt->nextarg;
                 continue;
             }
 
-            if (onas_ht_get(ddd_ht, pt->strarg, strlen(pt->strarg), NULL) != CL_SUCCESS) {
-                if (onas_ht_add_hierarchy(ddd_ht, pt->strarg)) {
+            if (onas_ht_get(ddd_ht, include_key, strlen(include_key), NULL) != CL_SUCCESS) {
+                if (onas_ht_add_hierarchy(ddd_ht, include_key)) {
                     logg(LOGG_ERROR, "ClamInotif: can't include '%s'\n", pt->strarg);
+                    free(include_key);
                     return onas_ddd_setup_failed();
                 } else {
                     logg(LOGG_INFO, "ClamInotif: watching '%s' (and all sub-directories)\n", pt->strarg);
                 }
             }
 
+            free(include_key);
             pt = (struct optstruct *)pt->nextarg;
         }
     }
@@ -660,30 +717,25 @@ void *onas_ddd_th(void *arg)
 
         idx = 0;
         while (NULL != include_list[idx]) {
-            if (onas_ht_get(ddd_ht, include_list[idx], strlen(include_list[idx]), NULL) != CL_SUCCESS) {
-                if (!strcmp(include_list[idx], "/")) {
-                    logg(LOGG_ERROR, "ClamInotif: Not watching path '%s' while DDD is enabled\n", include_list[idx]);
-                    logg(LOGG_ERROR, "ClamInotif: Please use the OnAccessMountPath option to watch '%s'\n", include_list[idx]);
-                    pt = (struct optstruct *)pt->nextarg;
-                    continue;
-                }
-
-                if (0 == strcmp(clamd_tmpdir, include_list[idx])) {
-                    logg(LOGG_ERROR, "ClamInotif: Not watching path '%s'\n", include_list[idx]);
-                    logg(LOGG_ERROR, "ClamInotif: ClamOnAcc should not watch the directory clamd is using for temp files\n");
-                    logg(LOGG_ERROR, "ClamInotif: Consider setting TemporaryDirectory in clamd.conf to a different directory.\n");
-                    pt = (struct optstruct *)pt->nextarg;
-                    continue;
-                }
-
-                if (onas_ht_add_hierarchy(ddd_ht, include_list[idx])) {
+            char *include_key = onas_ddd_include_key(include_list[idx]);
+            if (!include_key) return onas_ddd_setup_failed();
+            if (!strcmp(include_key, "/")) {
+                logg(LOGG_ERROR, "ClamInotif: Not watching path '%s' while DDD is enabled\n", include_list[idx]);
+                logg(LOGG_ERROR, "ClamInotif: Please use the OnAccessMountPath option to watch '%s'\n", include_list[idx]);
+            } else if (onas_ddd_same_path(clamd_tmpdir, include_key)) {
+                logg(LOGG_ERROR, "ClamInotif: Not watching path '%s'\n", include_list[idx]);
+                logg(LOGG_ERROR, "ClamInotif: ClamOnAcc should not watch the directory clamd is using for temp files\n");
+                logg(LOGG_ERROR, "ClamInotif: Consider setting TemporaryDirectory in clamd.conf to a different directory.\n");
+            } else if (onas_ht_get(ddd_ht, include_key, strlen(include_key), NULL) != CL_SUCCESS) {
+                if (onas_ht_add_hierarchy(ddd_ht, include_key)) {
                     logg(LOGG_ERROR, "ClamInotif: can't include '%s'\n", include_list[idx]);
+                    free(include_key);
                     return onas_ddd_setup_failed();
-                } else {
-                    logg(LOGG_INFO, "ClamInotif: watching '%s' (and all sub-directories)\n", include_list[idx]);
                 }
+                logg(LOGG_INFO, "ClamInotif: watching '%s' (and all sub-directories)\n", include_list[idx]);
             }
 
+            free(include_key);
             idx++;
         }
     }
@@ -693,6 +745,18 @@ void *onas_ddd_th(void *arg)
         while (pt) {
             if (CL_SUCCESS != onas_ddd_exclude_regex(pt->strarg)) {
                 return onas_ddd_setup_failed();
+            }
+            const struct optstruct *include_opt = optget(ctx->clamdopts, "OnAccessIncludePath");
+            if (include_opt->enabled) {
+                while (include_opt) {
+                    if (CL_SUCCESS != onas_ddd_exclude_root_spelling(pt->strarg, include_opt->strarg))
+                        return onas_ddd_setup_failed();
+                    include_opt = include_opt->nextarg;
+                }
+            }
+            for (idx = 0; include_list && include_list[idx]; idx++) {
+                if (CL_SUCCESS != onas_ddd_exclude_root_spelling(pt->strarg, include_list[idx]))
+                    return onas_ddd_setup_failed();
             }
             pt = (struct optstruct *)pt->nextarg;
         }
@@ -711,34 +775,42 @@ void *onas_ddd_th(void *arg)
 
         idx = 0;
         while (exclude_list[idx] != NULL) {
-            if (onas_ht_get(ddd_ht, exclude_list[idx], strlen(exclude_list[idx]), NULL) == CL_SUCCESS) {
-                if (onas_ht_rm_hierarchy(ddd_ht, exclude_list[idx], strlen(exclude_list[idx]), 0)) {
+            char *exclude_key = onas_ddd_include_key(exclude_list[idx]);
+            if (!exclude_key) return onas_ddd_setup_failed();
+            if (onas_ht_get(ddd_ht, exclude_key, strlen(exclude_key), NULL) == CL_SUCCESS) {
+                if (onas_ht_rm_hierarchy(ddd_ht, exclude_key, strlen(exclude_key), 0)) {
                     logg(LOGG_ERROR, "ClamInotif: can't exclude '%s'\n", exclude_list[idx]);
+                    free(exclude_key);
                     return onas_ddd_setup_failed();
                 } else {
                     logg(LOGG_INFO, "ClamInotif: excluding '%s' (and all sub-directories)\n", exclude_list[idx]);
                 }
             }
 
+            free(exclude_key);
             idx++;
         }
     }
 
     /* Also remove the clamd temp directory, in case its parent directory was watched */
     logg(LOGG_DEBUG, "Excluding temp directory: %s\n", clamd_tmpdir);
-    if (onas_ht_rm_hierarchy(ddd_ht, clamd_tmpdir, strlen(clamd_tmpdir), 0)) {
+    char *tmpdir_key = onas_ddd_include_key(clamd_tmpdir);
+    if (!tmpdir_key) return onas_ddd_setup_failed();
+    if (onas_ht_rm_hierarchy(ddd_ht, tmpdir_key, strlen(tmpdir_key), 0)) {
         logg(LOGG_DEBUG, "ClamInotif: NVM, didn't actually need to exclude '%s'\n", clamd_tmpdir);
     } else {
         logg(LOGG_INFO, "ClamInotif: excluding '%s' (and all sub-directories)\n", clamd_tmpdir);
     }
+    free(tmpdir_key);
 
     /* Watch provided paths recursively */
     if ((pt = optget(ctx->clamdopts, "OnAccessIncludePath"))->enabled) {
         while (pt) {
-            errno        = 0;
-            size_t ptlen = strlen(pt->strarg);
-            if (onas_ht_get(ddd_ht, pt->strarg, ptlen, NULL) == CL_SUCCESS) {
-                err = onas_ddd_watch(pt->strarg, ctx->fan_fd, ctx->fan_mask, onas_in_fd, in_mask);
+            char *include_key = onas_ddd_include_key(pt->strarg);
+            if (!include_key) return onas_ddd_setup_failed();
+            errno = 0;
+            if (onas_ht_get(ddd_ht, include_key, strlen(include_key), NULL) == CL_SUCCESS) {
+                err = onas_ddd_watch(include_key, ctx->fan_fd, ctx->fan_mask, onas_in_fd, in_mask);
                 if (err) {
 
                     if (0 == errno) {
@@ -754,10 +826,12 @@ void *onas_ddd_th(void *arg)
                             logg(LOGG_DEBUG, "\t $ echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p\n");
                         }
                     }
+                    free(include_key);
                     return onas_ddd_setup_failed();
                 }
                 watches_installed = true;
             }
+            free(include_key);
             pt = (struct optstruct *)pt->nextarg;
         }
     }
@@ -765,10 +839,11 @@ void *onas_ddd_th(void *arg)
     if (NULL != include_list) {
         idx = 0;
         while (NULL != include_list[idx]) {
-            errno          = 0;
-            uint64_t ptlen = strlen(include_list[idx]);
-            if (onas_ht_get(ddd_ht, include_list[idx], ptlen, NULL) == CL_SUCCESS) {
-                err = onas_ddd_watch(include_list[idx], ctx->fan_fd, ctx->fan_mask, onas_in_fd, in_mask);
+            char *include_key = onas_ddd_include_key(include_list[idx]);
+            if (!include_key) return onas_ddd_setup_failed();
+            errno = 0;
+            if (onas_ht_get(ddd_ht, include_key, strlen(include_key), NULL) == CL_SUCCESS) {
+                err = onas_ddd_watch(include_key, ctx->fan_fd, ctx->fan_mask, onas_in_fd, in_mask);
                 if (err) {
                     if (0 == errno) {
                         logg(LOGG_ERROR, "ClamInotif: could not watch path '%s', %s\n ", include_list[idx], cl_strerror(err));
@@ -783,10 +858,12 @@ void *onas_ddd_th(void *arg)
                             logg(LOGG_DEBUG, "\t $ echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p\n");
                         }
                     }
+                    free(include_key);
                     return onas_ddd_setup_failed();
                 }
                 watches_installed = true;
             }
+            free(include_key);
             idx++;
         }
     }
